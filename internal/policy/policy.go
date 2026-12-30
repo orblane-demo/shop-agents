@@ -73,7 +73,7 @@ func EvaluateReturn(order Order, asOfDate string) (Decision, error) {
 			RefundIssued: false,
 		}, nil
 	}
-	if days < ReturnWindowDays {
+	if days <= ReturnWindowDays {
 		return Decision{
 			Allowed:      true,
 			DaysElapsed:  days,

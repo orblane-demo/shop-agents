@@ -18,7 +18,7 @@ func TestEvaluateReturnBoundaries(t *testing.T) {
 		wantDays    int
 	}{
 		{name: "day 29 allowed", asOf: "2026-12-29", wantAllowed: true, wantDays: 29},
-		{name: "day 30 is the end of the window", asOf: "2026-12-30", wantAllowed: false, wantDays: 30},
+		{name: "day 30 included", asOf: "2026-12-30", wantAllowed: true, wantDays: 30},
 		{name: "day 31 denied", asOf: "2026-12-31", wantAllowed: false, wantDays: 31},
 	}
 
