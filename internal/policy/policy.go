@@ -63,7 +63,8 @@ func EvaluateReturn(order Order, asOfDate string) (Decision, error) {
 	if err != nil {
 		return Decision{}, fmt.Errorf("invalid asOfDate: %w", err)
 	}
-	days := int(asOf.Sub(ordered).Hours() / 24)
+	elapsed := asOf.Sub(ordered)
+	days := int(elapsed.Hours() / 24)
 	if days < 0 {
 		return Decision{
 			Allowed:      false,
@@ -73,7 +74,7 @@ func EvaluateReturn(order Order, asOfDate string) (Decision, error) {
 			RefundIssued: false,
 		}, nil
 	}
-	if days <= ReturnWindowDays {
+	if elapsed < ReturnWindowDays*24*time.Hour {
 		return Decision{
 			Allowed:      true,
 			DaysElapsed:  days,
