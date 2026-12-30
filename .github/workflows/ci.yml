@@ -1,0 +1,271 @@
+name: Test, build, evaluate the built images, and publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check formatting, vet, and unit tests in pinned Go container
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 \
+            sh -ec 'test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...'
+
+  secrets-and-deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install verified Gitleaks binary and scan repository
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${VERSION}_linux_x64.tar.gz"
+          curl -sSfL --proto '=https' --tlsv1.2 -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${archive}"
+          echo "${SHA256}  ${archive}" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          chmod 0755 "$RUNNER_TEMP/gitleaks"
+          "$RUNNER_TEMP/gitleaks" detect --source . --redact --no-banner
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          cache: false
+      - name: Scan Go dependencies with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+          cache: false
+      - name: Review dependency diff on pull requests
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - order-support
+          - returns-policy
+          - orders-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: cmd/${{ matrix.app }}/Dockerfile
+          platforms: linux/amd64
+          load: true
+          build-args: |
+            RELEASE=sha-${{ github.sha }}
+          tags: ${{ matrix.app }}:candidate
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          cache: false
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.app }}:candidate
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+          cache: false
+      - name: Save the scanned image for evaluation and publishing
+        env:
+          APP_NAME: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/image"
+          docker save -o "$RUNNER_TEMP/image/${APP_NAME}.tar" "${APP_NAME}:candidate"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.app }}
+          path: ${{ runner.temp }}/image/${{ matrix.app }}.tar
+          retention-days: 1
+
+  evaluate:
+    needs: [test, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+      - name: Load the scanned images and record their image IDs
+        id: ids
+        run: |
+          set -euo pipefail
+          ids=""
+          for app in order-support returns-policy orders-mcp; do
+            docker load -i "${RUNNER_TEMP}/images/image-${app}/${app}.tar"
+            id="$(docker image inspect --format '{{.Id}}' "${app}:candidate")"
+            ids="${ids:+${ids},}${app}=${id}"
+          done
+          echo "image-ids=${ids}" >>"$GITHUB_OUTPUT"
+      - name: Build the evaluation program while the network is still there
+        run: |
+          mkdir -p "$RUNNER_TEMP/evaluation"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/evaluation:/out" -w /src \
+            golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 \
+            sh -ec 'CGO_ENABLED=0 go build -buildvcs=false -trimpath -o /out/eval ./cmd/eval'
+      - name: Start the three real services on a private network without internet access
+        run: |
+          set -euo pipefail
+          docker network create --internal agents-eval
+          common=(--network agents-eval --read-only --cap-drop ALL --security-opt no-new-privileges
+            --user 65532:65532 --restart no)
+          docker run -d --name orders-mcp "${common[@]}" \
+            -e CHECKOUT_API_URL=http://eval:7000 -e OTEL_EXPORTER_OTLP_ENDPOINT=http://eval:4318 \
+            orders-mcp:candidate
+          docker run -d --name returns-policy "${common[@]}" \
+            -e OTEL_EXPORTER_OTLP_ENDPOINT=http://eval:4318 -e MODEL_MODE=recorded \
+            returns-policy:candidate
+          docker run -d --name order-support "${common[@]}" \
+            -e ORDERS_MCP_URL=http://orders-mcp:8090/mcp -e RETURNS_POLICY_URL=http://returns-policy:8091 \
+            -e OTEL_EXPORTER_OTLP_ENDPOINT=http://eval:4318 -e MODEL_MODE=recorded \
+            order-support:candidate
+      - name: Run the six evaluation cases against the running images
+        env:
+          IMAGE_IDS: ${{ steps.ids.outputs.image-ids }}
+        run: |
+          docker run --rm --name eval --network agents-eval \
+            -v "$PWD:/src" -v "$RUNNER_TEMP/evaluation:/evaluation:ro" -w /src \
+            -e GITHUB_SHA="$GITHUB_SHA" \
+            -e GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            -e GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            -e GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+            -e GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 \
+            /evaluation/eval -cases evals/cases.json -out eval-results.json -image-ids "$IMAGE_IDS"
+      - name: Show service logs and remove the services
+        if: always()
+        run: |
+          for c in orders-mcp returns-policy order-support; do
+            echo "--- $c"; docker logs "$c" 2>&1 | tail -40 || true
+          done
+          docker rm -f orders-mcp returns-policy order-support >/dev/null 2>&1 || true
+          docker network rm agents-eval >/dev/null 2>&1 || true
+      - name: Upload machine-readable evaluation results (always, including failures)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-results
+          path: eval-results.json
+          retention-days: 14
+
+  publish:
+    needs: [test, secrets-and-deps, evaluate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - order-support
+          - returns-policy
+          - orders-mcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: image-${{ matrix.app }}
+          path: ${{ runner.temp }}/image
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: eval-results
+          path: ${{ runner.temp }}/eval
+      - name: Load the same image that the evaluation tested and check its ID
+        env:
+          APP_NAME: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          docker load -i "${RUNNER_TEMP}/image/${APP_NAME}.tar"
+          tested="$(jq -r --arg app "$APP_NAME" '.imageIds[$app]' "${RUNNER_TEMP}/eval/eval-results.json")"
+          loaded="$(docker image inspect --format '{{.Id}}' "${APP_NAME}:candidate")"
+          test -n "$tested"
+          test "$tested" = "$loaded"
+          test "$(jq -r '.failed' "${RUNNER_TEMP}/eval/eval-results.json")" = "0"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the evaluated image unchanged
+        id: push
+        env:
+          APP_NAME: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER}/${APP_NAME}"
+          ref="${repo}:sha-${GITHUB_SHA}"
+          docker tag "${APP_NAME}:candidate" "$ref"
+          docker push "$ref"
+          digest="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "$ref" | awk -F'@' -v r="$repo" '$1 == r { print $2; exit }')"
+          test -n "$digest"
+          echo "digest=${digest}" >>"$GITHUB_OUTPUT"
+      - name: Generate SPDX SBOM from pushed digest
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository_owner }}/${{ matrix.app }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: ${{ matrix.app }}.spdx.json
+          upload-artifact: false
+      - name: Upload SPDX SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.app }}-spdx-sbom
+          path: ${{ matrix.app }}.spdx.json
+          retention-days: 14
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.app }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

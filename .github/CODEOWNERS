@@ -1,0 +1,3 @@
+* @orblane-demo/platform
+/internal/policy/ @orblane-demo/platform @orblane-demo/checkout
+/cmd/orders-mcp/ @orblane-demo/platform @orblane-demo/checkout

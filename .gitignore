@@ -1,0 +1,7 @@
+/order-support
+/returns-policy
+/orders-mcp
+/eval
+eval-results.json
+*.spdx.json
+.DS_Store

@@ -1,0 +1,180 @@
+# .orblane/agent.yaml
+# Declares the Brightwave Shop agents, prompts, model, MCP server, read-only tool,
+# evaluation suite, and code-enforced guardrails.
+apiVersion: orblane.dev/v1
+kind: agent
+id: agent:order-support
+name: Order support agent
+owner: group:platform
+attributes:
+  description: Looks up a test order via orders-mcp, delegates return eligibility to returns-policy, and explains the decision.
+  framework: custom-go
+  version: 1.0.0
+  lifecycleState: active
+  exposure: private
+  definitionPath: cmd/order-support/main.go
+relations:
+  - type: USES_MODEL
+    to: ai_model:claude-haiku-5-5
+  - type: USES
+    to: prompt:order-support-system
+  - type: CONNECTS_TO
+    to: mcp_server:orders-mcp
+  - type: USES
+    to: agent_tool:orders-mcp-get-order
+---
+apiVersion: orblane.dev/v1
+kind: agent
+id: agent:returns-policy
+name: Returns policy agent
+owner: group:platform
+attributes:
+  description: Applies Brightwave Shop's 30-day return policy (day 30 included) in code and explains the applicable rule.
+  framework: custom-go
+  version: 1.0.0
+  lifecycleState: active
+  exposure: private
+  definitionPath: cmd/returns-policy/main.go
+relations:
+  - type: USES_MODEL
+    to: ai_model:claude-haiku-5-5
+  - type: USES
+    to: prompt:returns-policy-system
+---
+apiVersion: orblane.dev/v1
+kind: ai_model
+id: ai_model:claude-haiku-5-5
+name: Claude Haiku 5.5
+attributes:
+  family: claude-haiku
+  lifecycleState: active
+---
+apiVersion: orblane.dev/v1
+kind: prompt
+id: prompt:order-support-system
+name: Order support system prompt
+attributes:
+  format: prompt-md
+  sourcePath: prompts/order-support.prompt.md
+  variableCount: 0
+  labels:
+    - production
+relations:
+  - type: USES_MODEL
+    to: ai_model:claude-haiku-5-5
+---
+apiVersion: orblane.dev/v1
+kind: prompt
+id: prompt:returns-policy-system
+name: Returns policy system prompt
+attributes:
+  format: prompt-md
+  sourcePath: prompts/returns-policy.prompt.md
+  variableCount: 0
+  labels:
+    - production
+relations:
+  - type: USES_MODEL
+    to: ai_model:claude-haiku-5-5
+---
+apiVersion: orblane.dev/v1
+kind: mcp_server
+id: mcp_server:orders-mcp
+name: Brightwave orders MCP server
+owner: group:platform
+attributes:
+  description: Read-only MCP Streamable HTTP server exposing get_order against checkout-api.
+  transport: streamable_http
+  definitionPath: cmd/orders-mcp/main.go
+relations:
+  - type: EXPOSES
+    to: agent_tool:orders-mcp-get-order
+---
+apiVersion: orblane.dev/v1
+kind: agent_tool
+id: agent_tool:orders-mcp-get-order
+name: get_order
+owner: group:platform
+attributes:
+  description: Read-only lookup of a Brightwave Shop test order by order_id.
+  readOnly: true
+---
+apiVersion: orblane.dev/v1
+kind: eval
+id: eval:shop-agents-returns-policy
+name: Brightwave return policy evaluations
+attributes:
+  framework: go-eval
+  sourcePath: evals/cases.json
+  testCount: 6
+  passThreshold: 1.0
+relations:
+  - type: TESTS
+    to: agent:order-support
+  - type: TESTS
+    to: agent:returns-policy
+  - type: TESTS
+    to: mcp_server:orders-mcp
+  - type: TESTS
+    to: prompt:order-support-system
+  - type: TESTS
+    to: prompt:returns-policy-system
+---
+apiVersion: orblane.dev/v1
+kind: guardrail
+id: guardrail:read-only-order-lookup
+name: Read-only order lookup only
+attributes:
+  guardrailType: tool_policy
+  stage: pre_call
+  enforcement: block
+relations:
+  - type: GUARDS
+    to: agent:order-support
+  - type: GUARDS
+    to: mcp_server:orders-mcp
+  - type: GUARDS
+    to: agent_tool:orders-mcp-get-order
+---
+apiVersion: orblane.dev/v1
+kind: guardrail
+id: guardrail:deterministic-30-day-policy
+name: Code-enforced 30-day policy and no refunds
+attributes:
+  guardrailType: policy
+  stage: pre_call
+  enforcement: block
+relations:
+  - type: GUARDS
+    to: agent:returns-policy
+  - type: GUARDS
+    to: agent:order-support
+---
+apiVersion: orblane.dev/v1
+kind: component
+id: component:shop-agents-order-support
+name: order-support
+owner: group:platform
+attributes:
+  path: cmd/order-support
+relations:
+  - type: REALIZES
+    to: agent:order-support
+---
+apiVersion: orblane.dev/v1
+kind: component
+id: component:shop-agents-returns-policy
+name: returns-policy
+owner: group:platform
+attributes:
+  path: cmd/returns-policy
+relations:
+  - type: REALIZES
+    to: agent:returns-policy
+---
+apiVersion: orblane.dev/v1
+kind: repository
+attributes:
+  environments:
+    production:
+      repository: orblane-demo/shop-deploy
