@@ -227,11 +227,11 @@ jobs:
         run: |
           set -euo pipefail
           docker load -i "${RUNNER_TEMP}/image/${APP_NAME}.tar"
-          tested="$(jq -r --arg app "$APP_NAME" '.imageIds[$app]' "${RUNNER_TEMP}/eval/eval-results.json")"
+          tested="$(jq -r --arg app "$APP_NAME" '[.images[] | select(.name == $app) | .configId] | if length == 1 then .[0] else "" end' "${RUNNER_TEMP}/eval/eval-results.json")"
           loaded="$(docker image inspect --format '{{.Id}}' "${APP_NAME}:candidate")"
           test -n "$tested"
           test "$tested" = "$loaded"
-          test "$(jq -r '.failed' "${RUNNER_TEMP}/eval/eval-results.json")" = "0"
+          test "$(jq -r '.cases | length > 0 and all(.passed == true)' "${RUNNER_TEMP}/eval/eval-results.json")" = "true"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -263,6 +263,13 @@ jobs:
           name: ${{ matrix.app }}-spdx-sbom
           path: ${{ matrix.app }}.spdx.json
           retention-days: 14
+      - name: Attest SPDX SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ matrix.app }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: ${{ matrix.app }}.spdx.json
+          push-to-registry: true
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

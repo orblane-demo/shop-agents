@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,24 +40,32 @@ type evalCase struct {
 }
 
 type caseResult struct {
-	ID      string `json:"id"`
-	Passed  bool   `json:"passed"`
-	Detail  string `json:"detail"`
-	Outcome string `json:"outcome,omitempty"`
+	ID      string
+	Passed  bool
+	Detail  string
+	Outcome string
+}
+
+type reportImage struct {
+	Name     string `json:"name"`
+	ConfigID string `json:"configId"`
+}
+
+type reportCase struct {
+	ID     string `json:"id"`
+	Passed bool   `json:"passed"`
 }
 
 type evalOutput struct {
-	Suite        string            `json:"suite"`
-	Cases        []caseResult      `json:"cases"`
-	Passed       int               `json:"passed"`
-	Failed       int               `json:"failed"`
-	Mode         string            `json:"mode"`
-	Commit       string            `json:"commit"`
-	ImageIDs     map[string]string `json:"imageIds"`
-	PromptDigest string            `json:"promptDigest"`
-	RunID        string            `json:"runId"`
-	RunAttempt   string            `json:"runAttempt"`
-	RunURL       string            `json:"runUrl"`
+	APIVersion   string        `json:"apiVersion"`
+	Suite        string        `json:"suite"`
+	Mode         string        `json:"mode"`
+	Commit       string        `json:"commit"`
+	RunID        string        `json:"runId"`
+	RunAttempt   int           `json:"runAttempt"`
+	PromptDigest string        `json:"promptDigest,omitempty"`
+	Images       []reportImage `json:"images"`
+	Cases        []reportCase  `json:"cases"`
 }
 
 // spanSink keeps every OTLP request body the services send.
@@ -82,16 +92,19 @@ func (s *spanSink) since(n int) []string {
 	return append([]string(nil), s.bodies[n:]...)
 }
 
-func promptDigest(paths ...string) string {
+func promptDigest(paths ...string) (string, error) {
 	h := sha256.New()
 	for _, p := range paths {
-		b, _ := os.ReadFile(p)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read prompt %s: %w", p, err)
+		}
 		h.Write([]byte(p))
 		h.Write([]byte{0})
 		h.Write(b)
 		h.Write([]byte{0})
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // fixtureOrders serves GET /orders/{id} in the shape checkout-api uses.
@@ -248,30 +261,46 @@ func main() {
 		results = append(results, res)
 	}
 
-	ids := map[string]string{}
+	digest, err := promptDigest("prompts/order-support.prompt.md", "prompts/returns-policy.prompt.md")
+	if err != nil {
+		fail(2, "%v", err)
+	}
+	attempt := 1
+	if rawAttempt := strings.TrimSpace(os.Getenv("GITHUB_RUN_ATTEMPT")); rawAttempt != "" {
+		n, err := strconv.Atoi(rawAttempt)
+		if err != nil || n < 1 {
+			fail(2, "invalid GITHUB_RUN_ATTEMPT %q", rawAttempt)
+		}
+		attempt = n
+	}
+
+	images := make([]reportImage, 0)
 	for _, pair := range strings.Split(*imageIDs, ",") {
 		if k, v, ok := strings.Cut(pair, "="); ok && k != "" {
-			ids[k] = v
+			images = append(images, reportImage{Name: k, ConfigID: v})
 		}
 	}
-	runURL := ""
-	if srv, repo, run := os.Getenv("GITHUB_SERVER_URL"), os.Getenv("GITHUB_REPOSITORY"), os.Getenv("GITHUB_RUN_ID"); srv != "" && repo != "" && run != "" {
-		runURL = fmt.Sprintf("%s/%s/actions/runs/%s", srv, repo, run)
+	sort.Slice(images, func(i, j int) bool { return images[i].Name < images[j].Name })
+
+	reportCases := make([]reportCase, 0, len(results))
+	for _, r := range results {
+		reportCases = append(reportCases, reportCase{ID: r.ID, Passed: r.Passed})
 	}
 	summary := evalOutput{
+		APIVersion:   "orblane.dev/eval-report/v1",
 		Suite:        "shop-agents-returns-policy",
-		Cases:        results,
-		Passed:       passed,
-		Failed:       failed,
 		Mode:         "recorded",
 		Commit:       os.Getenv("GITHUB_SHA"),
-		ImageIDs:     ids,
-		PromptDigest: promptDigest("prompts/order-support.prompt.md", "prompts/returns-policy.prompt.md"),
 		RunID:        os.Getenv("GITHUB_RUN_ID"),
-		RunAttempt:   os.Getenv("GITHUB_RUN_ATTEMPT"),
-		RunURL:       runURL,
+		RunAttempt:   attempt,
+		PromptDigest: digest,
+		Images:       images,
+		Cases:        reportCases,
 	}
-	encoded, _ := json.MarshalIndent(summary, "", "  ")
+	encoded, err := json.MarshalIndent(summary, "", "  ")
+	if err != nil {
+		fail(2, "encode report: %v", err)
+	}
 	if err := os.WriteFile(*outPath, append(encoded, '\n'), 0o644); err != nil {
 		fail(2, "write %s: %v", *outPath, err)
 	}
