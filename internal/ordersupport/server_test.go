@@ -27,12 +27,12 @@ func TestOrderSupportEndToEndAndRedactedTraces(t *testing.T) {
 	defer otlpSrv.Close()
 
 	checkoutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/orders/ord-30" {
+		if r.URL.Path == "/orders/ord-14" {
 			_ = json.NewEncoder(w).Encode(policy.Order{
-				OrderID:   "ord-30",
+				OrderID:   "ord-14",
 				SKU:       "demo-widget-1",
 				Quantity:  1,
-				OrderDate: time.Now().UTC().AddDate(0, 0, -30).Format("2006-01-02"),
+				OrderDate: time.Now().UTC().AddDate(0, 0, -14).Format("2006-01-02"),
 				Status:    "completed",
 			})
 			return
@@ -65,8 +65,8 @@ func TestOrderSupportEndToEndAndRedactedTraces(t *testing.T) {
 	}))
 	defer supportSrv.Close()
 
-	question := "Can I return ord-30 on day 30?"
-	payload, _ := json.Marshal(AskRequest{OrderID: "ord-30", Question: question})
+	question := "Can I return ord-14 on day 14?"
+	payload, _ := json.Marshal(AskRequest{OrderID: "ord-14", Question: question})
 	resp, err := supportSrv.Client().Post(supportSrv.URL+"/v1/support/ask", "application/json", bytes.NewReader(payload))
 	if err != nil {
 		t.Fatalf("ask failed: %v", err)
